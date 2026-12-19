@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
@@ -10,6 +10,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST?.trim() || '0.0.0.0';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const ALLOWED_VOICES = new Set([
   'Kore',
   'Puck',
@@ -313,9 +315,140 @@ function formatApiError(err: unknown): { status: number; message: string } {
   };
 }
 
+function getExpectedHosts(req: Request): Set<string> {
+  const hosts = new Set<string>();
+  const forwardedHost = req.get('x-forwarded-host')?.split(',')[0]?.trim();
+  const hostHeader = req.get('host')?.trim();
+  if (forwardedHost) hosts.add(forwardedHost.toLowerCase());
+  if (hostHeader) hosts.add(hostHeader.toLowerCase());
+
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl && appUrl !== 'MY_APP_URL') {
+    try {
+      hosts.add(new URL(appUrl).host.toLowerCase());
+    } catch {
+      // Ignore invalid APP_URL values
+    }
+  }
+  return hosts;
+}
+
+function verifySameOrigin(req: Request, res: Response, next: NextFunction): void {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
+    return;
+  }
+
+  const origin = req.get('origin');
+  if (!origin) {
+    next();
+    return;
+  }
+
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHosts = getExpectedHosts(req);
+    if (expectedHosts.size === 0 || !expectedHosts.has(originHost)) {
+      res.status(403).json({
+        error: 'Solicitud bloqueada por origen no autorizado.',
+      });
+      return;
+    }
+    next();
+  } catch {
+    res.status(403).json({
+      error: 'Solicitud bloqueada por encabezado de origen inválido.',
+    });
+  }
+}
+
+function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  message: string;
+}) {
+  const hits = new Map<string, number[]>();
+
+  const pruneTimer = setInterval(() => {
+    const cutoff = Date.now() - options.windowMs;
+    for (const [key, timestamps] of hits.entries()) {
+      const recent = timestamps.filter((t) => t > cutoff);
+      if (recent.length === 0) {
+        hits.delete(key);
+      } else {
+        hits.set(key, recent);
+      }
+    }
+  }, options.windowMs);
+  pruneTimer.unref();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const clientKey = req.ip || req.socket.remoteAddress || 'unknown';
+    const recent = (hits.get(clientKey) ?? []).filter((t) => t > cutoff);
+
+    if (recent.length >= options.maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((recent[0] + options.windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({ error: options.message });
+      return;
+    }
+
+    recent.push(now);
+    hits.set(clientKey, recent);
+    next();
+  };
+}
+
+function applySecurityHeaders(_req: Request, res: Response, next: NextFunction): void {
+  const scriptSrc = IS_PRODUCTION
+    ? "script-src 'self'"
+    : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
+  const connectSrc = IS_PRODUCTION ? "connect-src 'self'" : "connect-src 'self' ws: wss:";
+
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      scriptSrc,
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' https://fonts.gstatic.com data:",
+      "img-src 'self' data: blob:",
+      "media-src 'self' blob: data:",
+      connectSrc,
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+    ].join('; ')
+  );
+  next();
+}
+
 async function startServer(): Promise<void> {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use(applySecurityHeaders);
+  app.use('/api', verifySameOrigin);
   app.use(express.json({ limit: '5mb' }));
+
+  const pdfRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 15,
+    message: 'Demasiados archivos PDF enviados seguidos. Espera un momento e inténtalo de nuevo.',
+  });
+  const ttsRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+    message: 'Demasiadas solicitudes de audio seguidas. Espera un momento e inténtalo de nuevo.',
+  });
+
+  app.use('/api/tts', ttsRateLimiter);
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -323,6 +456,7 @@ async function startServer(): Promise<void> {
 
   app.post(
     '/api/pdf/extract',
+    pdfRateLimiter,
     express.raw({ type: 'application/pdf', limit: '25mb' }),
     async (req: Request, res: Response) => {
       try {
@@ -609,8 +743,8 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Estudio Vocal server listening on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Estudio Vocal server listening on http://${HOST}:${PORT}`);
   });
 }
 
