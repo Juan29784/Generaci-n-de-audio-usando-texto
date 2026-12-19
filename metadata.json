@@ -1,0 +1,6 @@
+{
+  "name": "Estudio Vocal",
+  "description": "Transforma texto, narraciones y guiones de diálogo en audio WAV natural con síntesis de voz de alta precisión.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
